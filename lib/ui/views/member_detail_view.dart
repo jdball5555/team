@@ -3084,7 +3084,6 @@ class _MemberDetailViewState extends ConsumerState<MemberDetailView> {
                                   'first_name': _initialUser?.firstName,
                                   'last_name': _initialUser?.lastName,
                                   'email': emailController.text.trim(),
-                                  'password': tempPassword,
                                   'needs_password_reset': true,
                                   'role': 'team_member',
                                   'storeId': _initialUser?.store,
@@ -3164,7 +3163,7 @@ class _MemberDetailViewState extends ConsumerState<MemberDetailView> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Please provide this information to the team member. They will be prompted to change their password upon their first login.',
+                'Give this to the team member. They set their own password the first time they sign in. The temporary password isn\'t saved anywhere, so note it now.',
                 style: TextStyle(
                   color: Theme.of(context).textTheme.bodySmall?.color,
                 ),

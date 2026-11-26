@@ -4,6 +4,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/schedule_models.dart';
+import '../providers/app_providers.dart' show canSeeTeamRecordsProvider;
 
 class ScheduleRepository {
   ScheduleRepository(this.storeId, {this.boardId = kMainBoardId});
@@ -470,9 +471,9 @@ final scheduledDaysBeforeProvider = FutureProvider.family<int, PriorDaysKey>(
 /// Everyone's reviewed training progress for a store, by member id.
 final trainingProgressProvider =
     StreamProvider.family<Map<String, TrainingProgress>, String>(
-      (ref, storeId) => ref
-          .watch(scheduleRepositoryProvider(storeId))
-          .streamTrainingProgress(),
+      (ref, storeId) => ref.watch(canSeeTeamRecordsProvider)
+          ? ref.watch(scheduleRepositoryProvider(storeId)).streamTrainingProgress()
+          : Stream.value(const {}),
     );
 
 typedef DaysBetweenKey = ({
@@ -523,13 +524,14 @@ final scheduleWeekProvider =
 
 final approvedTimeOffProvider =
     StreamProvider.family<List<TimeOffEntry>, String>(
-      (ref, storeId) => ref
-          .watch(scheduleRepositoryProvider(storeId))
-          .streamApprovedTimeOff(),
+      (ref, storeId) => ref.watch(canSeeTeamRecordsProvider)
+          ? ref.watch(scheduleRepositoryProvider(storeId)).streamApprovedTimeOff()
+          : Stream.value(const []),
     );
 
 final pendingTimeOffProvider =
     StreamProvider.family<List<TimeOffEntry>, String>(
-      (ref, storeId) =>
-          ref.watch(scheduleRepositoryProvider(storeId)).streamPendingTimeOff(),
+      (ref, storeId) => ref.watch(canSeeTeamRecordsProvider)
+          ? ref.watch(scheduleRepositoryProvider(storeId)).streamPendingTimeOff()
+          : Stream.value(const []),
     );

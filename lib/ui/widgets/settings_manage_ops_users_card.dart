@@ -65,13 +65,14 @@ class _SettingsManageOpsUsersCardState
         'email': email,
         'owned_stores': [widget.storeId],
         'is_ops_only': true,
+        'needs_password_reset': true,
       });
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Ops user generated! Email: $email | Password: $tempPassword. (Simulated sending email)',
+              'Ops user created. Email: $email | Temporary password: $tempPassword (not saved anywhere; they set their own when they first sign in)',
             ),
           ),
         );

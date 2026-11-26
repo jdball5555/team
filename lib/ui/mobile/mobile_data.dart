@@ -82,6 +82,16 @@ final myTeamRecordProvider = Provider<AsyncValue<UserModel?>>((ref) {
   final uid = user['id'] as String?;
   final linkedId = user['userId'] as String?;
   final email = (user['email'] as String? ?? '').trim().toLowerCase();
+  // A team-member login: its own full record (the team list may only be the
+  // roster, which leaves out fields like availability).
+  final ownStore = user['storeId'] as String?;
+  if (linkedId != null && linkedId.isNotEmpty && ownStore != null && ownStore.isNotEmpty) {
+    return ref.watch(ownMemberDocProvider).whenData(
+      (d) => d == null
+          ? null
+          : UserModel.fromJson({...d, 'id': linkedId, 'store': d['store'] ?? ownStore}),
+    );
+  }
   return ref.watch(allStoreUsersStreamProvider).whenData((users) {
     if (linkedId != null && linkedId.isNotEmpty) {
       final linked = users.where((u) => u.id == linkedId).firstOrNull;
@@ -668,6 +678,8 @@ final storeApprovedTimeOffProvider =
       List<({String userId, TimeOffRequest request})>,
       String
     >((ref, storeId) {
+      // Everyone's time off is for leaders only (see firestore.rules).
+      if (!ref.watch(canSeeTeamRecordsProvider)) return Stream.value(const []);
       return FirebaseFirestore.instance
           .collection('stores')
           .doc(storeId)
@@ -690,6 +702,7 @@ final storePendingTimeOffProvider = StreamProvider.family<int, String>((
   ref,
   storeId,
 ) {
+  if (!ref.watch(canSeeTeamRecordsProvider)) return Stream.value(0);
   return FirebaseFirestore.instance
       .collection('stores')
       .doc(storeId)

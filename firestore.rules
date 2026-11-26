@@ -1,0 +1,241 @@
+rules_version = '2';
+
+// Axis Team database rules.
+//
+// Who's who (users/{uid}, uid = the Firebase sign-in):
+//   developer    role "developer": every store
+//   owner / ops  owned_stores: [storeId, ...]: run those stores
+//   bot          role "bot" + owned_stores: sees those stores, changes nothing
+//   team member  storeId + userId: their store and their record
+//                (stores/{storeId}/users/{userId}). A leader is a team
+//                member whose record has access levels (access_levels):
+//                  Access Team Members  full team records, HR history
+//                  Access Schedule      schedules, time off, availability
+//                  Access Shift Board   shift boards
+//                  Access Roster        roster needs
+//                  Access Management    store settings and portal links
+// Console (Axis Optic's developer app) signs in with a token from the
+// consoleAdmin function that carries the claim developer: true.
+//
+// What a team member without access levels sees of coworkers is the roster
+// (stores/{storeId}/roster/{memberId}): names, titles and dates only, kept
+// in step with the full records by the onStoreUserWritten function. Pay,
+// notes, permits and history stay in the full record.
+//
+// Tests: firestore_tests/ (npm test there).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function console() { return signedIn() && request.auth.token.get('developer', false) == true; }
+    function profilePath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function hasProfile() { return signedIn() && exists(profilePath()); }
+    function me() { return get(profilePath()).data; }
+    function myStores() { return me().get('owned_stores', []); }
+    function myStore() { return me().get('storeId', ''); }
+    function myMemberId() { return me().get('userId', ''); }
+
+    // Every store.
+    function isDev() { return console() || (hasProfile() && me().get('role', '') == 'developer'); }
+    // Owners, ops leaders and bots (bots only look).
+    function isStaff() { return isDev() || (hasProfile() && myStores().size() > 0); }
+    function staffOf(storeId) { return isDev() || (hasProfile() && storeId in myStores()); }
+    function managerOf(storeId) {
+      return isDev() || (hasProfile() && storeId in myStores() && me().get('role', '') != 'bot');
+    }
+    function memberOf(storeId) { return hasProfile() && myStore() == storeId && myMemberId() != ''; }
+    function isMe(storeId, memberId) { return memberOf(storeId) && myMemberId() == memberId; }
+    // A leader's access level, from their own team record (which they can't
+    // change: see users/{memberId} below).
+    function level(storeId, key) {
+      return memberOf(storeId)
+        && get(/databases/$(database)/documents/stores/$(storeId)/users/$(myMemberId()))
+             .data.get('access_levels', {}).get(key, false) == true;
+    }
+    function seesTeamRecords(storeId) {
+      return staffOf(storeId) || level(storeId, 'Access Team Members') || level(storeId, 'Access Schedule');
+    }
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    function keepsAccess() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['access_levels', 'role']);
+    }
+
+    // ------------------------------------------------------------- stores
+    match /stores/{storeId} {
+      allow get: if staffOf(storeId) || memberOf(storeId);
+      allow list: if isDev();
+      allow create, delete: if isDev();
+      allow update: if managerOf(storeId);
+
+      // Owners and ops leaders run everything in their stores; bots and the
+      // developer see it. Team members get what's listed below.
+      match /{document=**} {
+        allow read: if staffOf(storeId);
+        allow write: if managerOf(storeId);
+      }
+
+      // Store settings (schedule hours, features, title journey...).
+      match /settings/{docId} {
+        allow read: if memberOf(storeId);
+        allow write: if level(storeId, 'Access Management')
+          || (docId == 'roster_needs' && level(storeId, 'Access Roster'))
+          || (docId == 'schedule_requests' && level(storeId, 'Access Schedule'));
+      }
+
+      // Names, titles and dates of the team: what everyone on the team sees.
+      // Written by the onStoreUserWritten function only.
+      match /roster/{memberId} {
+        allow read: if memberOf(storeId);
+      }
+
+      // Logins of this store (owners, ops, bots): written by onUserWritten.
+      match /logins/{uid} {
+        allow read: if staffOf(storeId);
+      }
+
+      // Full team records: pay, notes, permits, history.
+      match /users/{memberId} {
+        allow read: if isMe(storeId, memberId) || seesTeamRecords(storeId);
+        // Your own record: your phone, availability, name and the
+        // "you were promoted" screen.
+        allow update: if isMe(storeId, memberId) && onlyChanges([
+          'fcm_tokens', 'notifications_enabled', 'active_availability',
+          'promotion', 'first_name', 'last_name', 'email'
+        ]);
+        // Leaders with Access Team Members edit records, but never anyone's
+        // access levels or role (theirs included).
+        allow create: if level(storeId, 'Access Team Members')
+          && !('access_levels' in request.resource.data) && !('role' in request.resource.data);
+        allow update: if level(storeId, 'Access Team Members') && keepsAccess();
+      }
+
+      // Schedules and their shifts.
+      match /schedules/{rest=**} {
+        allow read: if memberOf(storeId);
+        allow write: if level(storeId, 'Access Schedule');
+      }
+      match /schedule_days/{rest=**} {
+        allow read: if memberOf(storeId);
+        allow write: if level(storeId, 'Access Schedule');
+      }
+      match /schedule_templates/{rest=**} {
+        allow read: if memberOf(storeId);
+        allow write: if level(storeId, 'Access Schedule');
+      }
+      match /schedule_boards/{rest=**} {
+        allow read: if memberOf(storeId);
+        allow write: if level(storeId, 'Access Shift Board') || level(storeId, 'Access Schedule');
+      }
+
+      // Time off: your own requests; leaders with Access Schedule or Access
+      // Team Members see and answer everyone's.
+      match /time_off_requests/{requestId} {
+        allow read: if seesTeamRecords(storeId)
+          || (memberOf(storeId) && resource.data.user_id == myMemberId());
+        allow create: if memberOf(storeId)
+          && request.resource.data.user_id == myMemberId()
+          && request.resource.data.get('status', 'pending') == 'pending';
+        allow delete: if memberOf(storeId)
+          && resource.data.user_id == myMemberId()
+          && resource.data.get('status', 'pending') == 'pending';
+        allow update: if level(storeId, 'Access Schedule') || level(storeId, 'Access Team Members');
+      }
+
+      // Availability: your own; schedule leaders see and set everyone's.
+      match /active_availability/{memberId} {
+        allow read: if isMe(storeId, memberId) || seesTeamRecords(storeId);
+        allow write: if isMe(storeId, memberId) || level(storeId, 'Access Schedule');
+      }
+
+      // HR: disciplinary records and training reviews.
+      match /employee_infractions/{rest=**} {
+        allow read, write: if level(storeId, 'Access Team Members');
+      }
+      match /training_progress/{rest=**} {
+        allow read: if level(storeId, 'Access Team Members') || level(storeId, 'Access Schedule');
+        allow write: if level(storeId, 'Access Team Members');
+      }
+
+      // Links shown in the portal.
+      match /portal_links/{linkId} {
+        allow read: if memberOf(storeId);
+        allow write: if level(storeId, 'Access Management');
+      }
+    }
+
+    // A team member's own shifts across schedules (the phone app's
+    // collection-group query on user_id). Staff look up one person's shifts
+    // across their stores the same way.
+    match /{path=**}/shifts/{shiftId} {
+      allow read: if isStaff()
+        || (hasProfile() && myMemberId() != '' && resource.data.user_id == myMemberId());
+    }
+
+    // -------------------------------------------------------------- users
+    match /users/{userId} {
+      // Your own login; staff see the logins of their own stores (the
+      // stores' login lists are in stores/{storeId}/logins); the sign-in
+      // screen can look yours up by email.
+      allow get: if signedIn() && (request.auth.uid == userId || isDev()
+        || (isStaff() && (resource.data.get('owned_stores', []).hasAny(myStores())
+                          || resource.data.get('storeId', '') in myStores())));
+      allow list: if isDev()
+        || (signedIn() && resource.data.get('email', '') == request.auth.token.get('email', '-'));
+
+      // Owners and ops create logins for their own stores only, never a
+      // developer. A team member finishing an invite creates their own, if
+      // their store record already has their email.
+      allow create: if isDev()
+        || (isStaff() && me().get('role', '') != 'bot'
+            && request.resource.data.get('role', '') != 'developer'
+            && request.resource.data.get('developer', false) != true
+            && request.resource.data.get('owned_stores', []).hasOnly(myStores())
+            && (request.resource.data.get('storeId', '') == ''
+                || request.resource.data.storeId in myStores()))
+        || (signedIn() && request.auth.uid == userId
+            && request.resource.data.get('role', '') == 'team_member'
+            && request.resource.data.keys().hasOnly(['first_name', 'last_name', 'email', 'role', 'storeId', 'userId'])
+            && get(/databases/$(database)/documents/stores/$(request.resource.data.storeId)/users/$(request.resource.data.userId)).data.get('email', '-').lower()
+               == request.auth.token.get('email', '').lower());
+
+      // You can change your name and email, and finish setting your
+      // password (which also removes any old stored one). Staff can also
+      // set their own access levels (e.g. "Appear in Roster"); nobody can
+      // give themselves stores or a role.
+      allow update: if isDev()
+        || (signedIn() && request.auth.uid == userId
+            && onlyChanges(['first_name', 'last_name', 'email', 'updated_at', 'needs_password_reset', 'password'])
+            && !('password' in request.resource.data)
+            && request.resource.data.get('needs_password_reset', false) == false)
+        || (isStaff() && request.auth.uid == userId && me().get('role', '') != 'bot'
+            && onlyChanges(['access_levels', 'first_name', 'last_name', 'email', 'updated_at']))
+        || (isStaff() && request.auth.uid != userId && me().get('role', '') != 'bot'
+            && (resource.data.get('owned_stores', []).hasAny(myStores())
+                || resource.data.get('storeId', '') in myStores())
+            && request.resource.data.get('owned_stores', []).hasOnly(myStores())
+            && (request.resource.data.get('storeId', '') == ''
+                || request.resource.data.storeId in myStores())
+            && request.resource.data.get('role', '') != 'developer'
+            && request.resource.data.get('developer', false) != true);
+      allow delete: if isDev()
+        || (isStaff() && request.auth.uid != userId && me().get('role', '') != 'bot'
+            && (resource.data.get('owned_stores', []).hasAny(myStores())
+                || resource.data.get('storeId', '') in myStores()));
+
+      // Your own dashboard and roster layouts.
+      match /{sub}/{docId} {
+        allow read, write: if signedIn() && request.auth.uid == userId;
+      }
+    }
+
+    // ------------------------------------------------------ notifications
+    // Scheduled pushes (promotions); sent by the sendDueNotifications
+    // function. Write-only for owners and ops.
+    match /notifications/{notificationId} {
+      allow create: if isStaff() && me().get('role', '') != 'bot';
+      allow read, update, delete: if false;
+    }
+  }
+}

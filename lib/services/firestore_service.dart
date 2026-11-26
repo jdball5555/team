@@ -9,27 +9,40 @@ class FirestoreService {
   final String? storeId;
   final List<String>? allowedStoreIds;
 
-  FirestoreService({this.storeId, this.allowedStoreIds});
+  FirestoreService({
+    this.storeId,
+    this.allowedStoreIds,
+    this.rosterOnly = false,
+    this.showLogins = true,
+  });
 
+  /// Team members without leader access see the roster (names, titles and
+  /// dates: stores/{id}/roster), not full team records. Matches the rules.
+  final bool rosterOnly;
+
+  /// Owners, ops and bots also see the store's logins (stores/{id}/logins).
+  final bool showLogins;
+
+  /// Stores this login can use: null means every store (developer); a list
+  /// means only those (owners: owned_stores, team members: their store).
+  /// The database rules allow exactly the same.
   List<Map<String, dynamic>> _filterAllowedStores(
     List<Map<String, dynamic>> stores,
   ) {
-    if (allowedStoreIds != null && allowedStoreIds!.isNotEmpty) {
-      return stores.where((s) => allowedStoreIds!.contains(s['id'])).toList();
-    }
-    return stores;
+    final allowed = allowedStoreIds;
+    if (allowed == null) return stores;
+    return stores.where((s) => allowed.contains(s['id'])).toList();
   }
+
 
   bool get isStoreAllowed {
     if (storeId == null) return true;
-    if (allowedStoreIds == null || allowedStoreIds!.isEmpty) return true;
+    if (allowedStoreIds == null) return true;
     return allowedStoreIds!.contains(storeId);
   }
 
   Stream<Map<String, dynamic>?> streamStore(String sid) {
-    if (allowedStoreIds != null &&
-        allowedStoreIds!.isNotEmpty &&
-        !allowedStoreIds!.contains(sid)) {
+    if (allowedStoreIds != null && !allowedStoreIds!.contains(sid)) {
       return Stream.value(null);
     }
     return _db
@@ -40,11 +53,23 @@ class FirestoreService {
   }
 
   Stream<List<Map<String, dynamic>>> streamAllStores() {
-    return _db.collection('stores').snapshots().map((snapshot) {
-      final list =
-          snapshot.docs.map((doc) => {'id': doc.id, ...doc.data()}).toList();
-      return _filterAllowedStores(list);
-    });
+    final allowed = allowedStoreIds;
+    if (allowed == null) {
+      return _db.collection('stores').snapshots().map(
+        (snapshot) =>
+            snapshot.docs.map((doc) => {'id': doc.id, ...doc.data()}).toList(),
+      );
+    }
+    // Only the stores this login may read, one document each (the rules
+    // don't let an owner list the whole collection).
+    if (allowed.isEmpty) return Stream.value(const []);
+    return Rx.combineLatestList(
+      allowed.map(
+        (sid) => _db.collection('stores').doc(sid).snapshots().map(
+          (doc) => doc.exists ? {'id': doc.id, ...doc.data()!} : null,
+        ),
+      ),
+    ).map((docs) => docs.whereType<Map<String, dynamic>>().toList());
   }
 
   Future<void> updateStoreName(String sid, String name) async {
@@ -290,7 +315,7 @@ class FirestoreService {
     final teamStream = _db
         .collection('stores')
         .doc(sid)
-        .collection('users')
+        .collection(rosterOnly ? 'roster' : 'users')
         .snapshots()
         .map(
           (snapshot) => snapshot.docs.map((doc) {
@@ -303,9 +328,12 @@ class FirestoreService {
           }).toList(),
         );
 
+    if (rosterOnly || !showLogins) return teamStream;
+
     final ownerStream = _db
-        .collection('users')
-        .where('owned_stores', arrayContains: sid)
+        .collection('stores')
+        .doc(sid)
+        .collection('logins')
         .snapshots()
         .map(
           (snapshot) => snapshot.docs.map((doc) {
@@ -614,7 +642,7 @@ class FirestoreService {
   Future<int> deleteAllData() async {
     final targetStores = storeId != null
         ? [storeId!]
-        : (allowedStoreIds != null && allowedStoreIds!.isNotEmpty)
+        : allowedStoreIds != null
             ? allowedStoreIds!
             : (await _db.collection('stores').get()).docs.map((d) => d.id).toList();
 
@@ -644,19 +672,32 @@ class FirestoreService {
 
     for (final sId in targetStores) {
       final store = _db.collection('stores').doc(sId);
+      // Sample team members' ids, for their fake logins below.
+      final seededIds = (await store.collection('users').get())
+          .docs
+          .map((d) => d.id)
+          .where((id) => id.startsWith('seed_${sId}_'))
+          .toList();
       await deleteAll(store.collection('users'));
       await deleteAll(store.collection('active_availability'));
       await deleteAll(store.collection('time_off_requests'));
       await deleteAll(store.collection('employee_infractions'));
       await deleteAll(store.collection('training_progress'));
 
-      // Fake logins made by "Seed Sample Store Data" (real ones stay).
-      final logins = await _db
-          .collection('users')
-          .where('storeId', isEqualTo: sId)
-          .get();
-      for (final doc in logins.docs) {
-        if (doc.data()['seeded'] == true) await deleteRef(doc.reference);
+      // Fake logins made by "Seed Sample Store Data" (real ones stay). Looked
+      // up one by one: owners can't list every login (see firestore.rules).
+      for (final id in seededIds) {
+        try {
+          final login = await _db
+              .collection('users')
+              .doc('seed_login_${sId}_${id.substring('seed_${sId}_'.length)}')
+              .get();
+          if (login.exists && login.data()?['seeded'] == true) {
+            await deleteRef(login.reference);
+          }
+        } on FirebaseException catch (_) {
+          // Already gone (the rules don't let staff read a missing login).
+        }
       }
 
       // Posted weeks: their shift docs first (deleting a doc doesn't delete
@@ -705,16 +746,16 @@ class FirestoreService {
   /// "All Stores" selected every store (each gets its own team, with new
   /// random names).
   Future<List<({String id, String name})>> sampleStores() async {
-    final stores = (await _db.collection('stores').get()).docs;
+    final ids = storeId != null
+        ? [storeId!]
+        : allowedStoreIds ??
+            (await _db.collection('stores').get()).docs.map((d) => d.id).toList();
+    final stores = await Future.wait(
+      ids.map((id) => _db.collection('stores').doc(id).get()),
+    );
     return [
       for (final d in stores)
-        if (storeId == null)
-          if (allowedStoreIds == null ||
-              allowedStoreIds!.isEmpty ||
-              allowedStoreIds!.contains(d.id))
-            (id: d.id, name: d.data()['name'] as String? ?? d.id)
-        else if (d.id == storeId)
-          (id: d.id, name: d.data()['name'] as String? ?? d.id),
+        if (d.exists) (id: d.id, name: d.data()?['name'] as String? ?? d.id),
     ];
   }
 

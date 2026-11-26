@@ -25,7 +25,7 @@ Screenshots show a test store filled with made-up sample data.
 - **Team member app.** My schedule, the shift board, the roster and the person's own journey, on Android and iOS.
 - **Multiple stores.** Owners switch between stores and see each one's team at a glance.
 - **Store export.** Download a store's whole setup and team as a spreadsheet.
-- **Feedback.** Bug reports and ideas go to the developers' inbox, with replies sent back to the person.
+- **Feedback.** Bug reports and ideas go to my Axis Optic inbox (answered in Console, my developer app), with replies shown back to the person in the app.
 
 ## Built with
 
@@ -48,9 +48,13 @@ lib/
   ui/mobile/           team member phone app
   ui/widgets/          shared widgets
 functions/
-  index.js             Cloud Functions: scheduled push notifications, feedback, account email changes
+  index.js             Cloud Functions: scheduled push notifications, account email changes, team roster and login lists, new login and store alerts to Axis Optic
+  console.js           admin connection for Console, my Axis Optic developer app
+firestore.rules        database security rules
+firestore_tests/       tests for the security rules (Firestore emulator)
 backend/               CP-SAT scheduling service (FastAPI), see backend/README.md
 tools/store_intros/    builds the sign-in blueprint animations
+tools/                 account audit and roster / login list rebuild scripts
 test/                  widget and unit tests
 ```
 
@@ -65,15 +69,28 @@ The Firebase config in this repository is a placeholder, so the app needs a Fire
 
 The scheduling backend is optional. See [backend/README.md](backend/README.md) to run it, and build the app with `--dart-define=SCHEDULE_BACKEND_URL=...` to use it.
 
+Run tests with `flutter test`. The database rules tests run with `npm install && npm test` in `firestore_tests/` (needs Java for the Firestore emulator).
+
+## Security
+
+The Firestore rules give each login only what its role needs:
+
+- **Owners and ops leaders** run their own stores and nothing else. They see and manage only their stores' logins, and can't give anyone a store they don't own or make a developer. Bots can look but not change anything.
+- **Team members** see their store's schedules, settings and the team roster (names, titles and dates only), plus their own record, time off and availability. Pay, notes, permits, HR records and coworkers' time off stay private.
+- **Leaders** are team members whose access levels open more: Access Team Members (full team records and HR), Access Schedule (schedules, time off and availability), Access Shift Board, Access Roster and Access Management (store settings and portal links). Only owners and ops can change access levels.
+- Passwords are never stored in the database; new logins set their own on first sign-in.
+
+The roster and each store's login list are copies that Cloud Functions keep up to date, so the rules never have to expose a full record to show a name. The rules tests in `firestore_tests/` check that the app's normal actions are allowed for each role and that each of these limits holds.
+
 ## Deployment
 
 ```bash
 flutter build web --release
 firebase deploy --only hosting
-firebase deploy --only functions
+firebase deploy --only functions,firestore:rules
 ```
 
-The Cloud Functions read the developer logins from `functions/.env`, which is not in the repository (see `functions/.env.example`). On macOS you can also double-click `deploy_team_website.command` or `deploy_notifications.command`.
+On macOS you can also double-click `deploy_team_website.command` or `deploy_notifications.command`.
 
 ## How it was built
 
@@ -83,7 +100,7 @@ All names, stores and schedules in the sample data and tests are made up.
 
 ## Status
 
-**Current version: 0.9.5.** In active development. See the [changelog](CHANGELOG.md) for version history.
+**Current version: 0.9.6.** In active development. See the [changelog](CHANGELOG.md) for version history.
 
 ## License
 

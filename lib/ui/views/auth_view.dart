@@ -1,5 +1,6 @@
 import '../widgets/axis_loader.dart';
 import '../widgets/store_intro.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -47,7 +48,6 @@ class _AuthViewState extends ConsumerState<AuthView> {
   final _signupConfirmPasswordController = TextEditingController();
 
   // Temp Stores
-  List<String> _selectedStores = [];
   bool _isLoading = false;
   String? _errorMessage;
 
@@ -76,21 +76,25 @@ class _AuthViewState extends ConsumerState<AuthView> {
 
   Future<void> _checkRememberedUser() async {
     final prefs = await SharedPreferences.getInstance();
+    // Older versions kept the password on the device for this. Never again:
+    // Firebase keeps the sign-in itself.
+    await prefs.remove('saved_password');
     final savedEmail = prefs.getString('saved_email');
-    final savedPassword = prefs.getString('saved_password');
-    if (savedEmail != null && savedPassword != null) {
-      if (mounted) {
-        setState(() {
-          _loginEmailController.text = savedEmail;
-          _loginPasswordController.text = savedPassword;
-          _rememberDevice = true;
-        });
+    if (savedEmail != null && mounted) {
+      setState(() {
+        _loginEmailController.text = savedEmail;
+        _rememberDevice = true;
+      });
+    }
+    final user = await FirebaseAuth.instance.authStateChanges().first;
+    if (user != null) {
+      try {
+        await _enter(user, user.email ?? savedEmail ?? '');
+      } catch (e) {
+        if (mounted) setState(() => _errorMessage = _sanitizeError(e, 'Error: $e'));
       }
-      await _handleLogin();
-      // Still here: it didn't work, so show the form (with the error).
-      if (mounted && _errorMessage != null)
-        setState(() => _autoSigningIn = false);
-    } else if (mounted) {
+    }
+    if (mounted && ref.read(currentUserProvider) == null && !_needsPasswordReset) {
       setState(() => _autoSigningIn = false);
     }
   }
@@ -117,6 +121,74 @@ class _AuthViewState extends ConsumerState<AuthView> {
     return defaultMessage ?? errorString;
   }
 
+  /// Loads the signed-in user's profile and opens the app.
+  Future<void> _enter(User user, String email) async {
+    final uid = user.uid;
+
+    // Fetch user profile from Firestore by uid or email
+    final doc = await FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .get();
+
+    Map<String, dynamic> data;
+    String activeUid = uid;
+
+    if (doc.exists) {
+      data = doc.data()!;
+    } else {
+      final emailQuery = await FirebaseFirestore.instance
+          .collection('users')
+          .where('email', isEqualTo: email.trim().toLowerCase())
+          .get();
+      if (emailQuery.docs.isNotEmpty) {
+        data = emailQuery.docs.first.data();
+        activeUid = emailQuery.docs.first.id;
+      } else {
+        if (mounted) {
+          setState(
+            () => _errorMessage = 'User profile not found in database',
+          );
+        }
+        return;
+      }
+    }
+
+    if (data['needs_password_reset'] == true) {
+      if (mounted) {
+        setState(() {
+          _resetUserId = activeUid;
+          _needsPasswordReset = true;
+          _autoSigningIn = false;
+        });
+      }
+      return;
+    }
+
+    ref.read(currentUserProvider.notifier).state = {'id': activeUid, ...data};
+    ref.read(storeIntroRequestProvider.notifier).state = null;
+    StoreIntros.rememberAccount(email, StoreIntros.storeIdsOf(data));
+
+    // Auto select store to 'All Stores'
+    ref.read(currentStoreIdProvider.notifier).state = null;
+
+    final prefs = await SharedPreferences.getInstance();
+    if (_rememberDevice) {
+      await prefs.setString('saved_email', email);
+    } else {
+      await prefs.remove('saved_email');
+      await prefs.remove('saved_password');
+    }
+
+    if (mounted) {
+      if (data['role'] == 'team_member') {
+        context.go('/team_member_dashboard');
+      } else {
+        context.go('/dashboard');
+      }
+    }
+  }
+
   Future<void> _handleLogin() async {
     final email = _loginEmailController.text.trim();
     final password = _loginPasswordController.text;
@@ -139,62 +211,14 @@ class _AuthViewState extends ConsumerState<AuthView> {
     }
 
     try {
+      if (kIsWeb) {
+        await FirebaseAuth.instance.setPersistence(
+          _rememberDevice ? Persistence.LOCAL : Persistence.SESSION,
+        );
+      }
       final userCredential = await FirebaseAuth.instance
           .signInWithEmailAndPassword(email: email, password: password);
-      final uid = userCredential.user!.uid;
-
-      // Fetch user profile from Firestore by uid or email
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(uid)
-          .get();
-
-      Map<String, dynamic> data;
-      String activeUid = uid;
-
-      if (doc.exists) {
-        data = doc.data()!;
-      } else {
-        final emailQuery = await FirebaseFirestore.instance
-            .collection('users')
-            .where('email', isEqualTo: email.trim().toLowerCase())
-            .get();
-        if (emailQuery.docs.isNotEmpty) {
-          data = emailQuery.docs.first.data();
-          activeUid = emailQuery.docs.first.id;
-        } else {
-          if (mounted) {
-            setState(
-              () => _errorMessage = 'User profile not found in database',
-            );
-          }
-          return;
-        }
-      }
-
-      ref.read(currentUserProvider.notifier).state = {'id': activeUid, ...data};
-      ref.read(storeIntroRequestProvider.notifier).state = null;
-      StoreIntros.rememberAccount(email, StoreIntros.storeIdsOf(data));
-
-      // Auto select store to 'All Stores'
-      ref.read(currentStoreIdProvider.notifier).state = null;
-
-      final prefs = await SharedPreferences.getInstance();
-      if (_rememberDevice) {
-        await prefs.setString('saved_email', email);
-        await prefs.setString('saved_password', password);
-      } else {
-        await prefs.remove('saved_email');
-        await prefs.remove('saved_password');
-      }
-
-      if (mounted) {
-        if (data['role'] == 'team_member') {
-          context.go('/team_member_dashboard');
-        } else {
-          context.go('/dashboard');
-        }
-      }
+      await _enter(userCredential.user!, email);
     } on FirebaseAuthException catch (e) {
       if (mounted) {
         if (e.code == 'invalid-email') {
@@ -232,38 +256,33 @@ class _AuthViewState extends ConsumerState<AuthView> {
       setState(() => _errorMessage = 'Passwords do not match or are empty.');
       return;
     }
+    if (newPass.length < 8) {
+      setState(() => _errorMessage = 'Use at least 8 characters.');
+      return;
+    }
 
     setState(() {
       _isLoading = true;
       _errorMessage = null;
     });
     try {
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(_resetUserId)
-          .update({'password': newPass, 'needs_password_reset': false});
-
-      // Fetch the updated user data
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(_resetUserId)
-          .get();
-      if (doc.exists) {
-        final data = doc.data()!;
-        ref.read(currentUserProvider.notifier).state = {
-          'id': _resetUserId,
-          ...data,
-        };
-
-        ref.read(currentStoreIdProvider.notifier).state = null;
-
-        if (mounted) {
-          if (data['role'] == 'team_member') {
-            context.go('/team_member_dashboard');
-          } else {
-            context.go('/dashboard');
-          }
-        }
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) throw Exception('Please sign in again.');
+      await user.updatePassword(newPass);
+      final ref0 = FirebaseFirestore.instance.collection('users').doc(_resetUserId);
+      await ref0.update({
+        'needs_password_reset': false,
+        'password': FieldValue.delete(),
+      });
+      setState(() => _needsPasswordReset = false);
+      await _enter(user, user.email ?? '');
+    } on FirebaseAuthException catch (e) {
+      if (mounted) {
+        setState(
+          () => _errorMessage = e.code == 'requires-recent-login'
+              ? 'Please sign out and sign in again, then set your password.'
+              : _sanitizeError(e, e.message ?? 'Couldn\'t set the password.'),
+        );
       }
     } catch (e) {
       if (mounted) setState(() => _errorMessage = 'Error: $e');
@@ -303,6 +322,11 @@ class _AuthViewState extends ConsumerState<AuthView> {
       // Create user globally
       final isTeamMemberSetup =
           widget.setupMemberId != null && widget.setupStoreId != null;
+      if (!isTeamMemberSetup) {
+        // Owner and leader logins are created for people (Console or
+        // Settings → Access); there's no self sign-up.
+        throw Exception('Accounts come from an invite. Contact contact@axisoptic.com.');
+      }
 
       await FirebaseFirestore.instance.collection('users').doc(uid).set({
         'first_name': first,
@@ -311,7 +335,6 @@ class _AuthViewState extends ConsumerState<AuthView> {
         'role': isTeamMemberSetup ? 'team_member' : 'owner',
         if (isTeamMemberSetup) 'storeId': widget.setupStoreId,
         if (isTeamMemberSetup) 'userId': widget.setupMemberId,
-        if (!isTeamMemberSetup) 'owned_stores': _selectedStores,
       });
 
       if (isTeamMemberSetup) {
@@ -382,63 +405,6 @@ class _AuthViewState extends ConsumerState<AuthView> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
-  }
-
-  void _showStoreSelector() {
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          backgroundColor: Theme.of(context).cardColor,
-          title: const Text('Select Stores to be added to'),
-          content: SizedBox(
-            width: 400,
-            child: Consumer(
-              builder: (context, ref, _) {
-                final allStoresAsync = ref.watch(allStoresStreamProvider);
-                return allStoresAsync.when(
-                  data: (stores) {
-                    return StatefulBuilder(
-                      builder: (context, setDialogState) {
-                        return ListView(
-                          shrinkWrap: true,
-                          children: stores.map((s) {
-                            final storeId = s['id'] as String;
-                            final storeName = s['name'] as String? ?? 'Unknown';
-                            return CheckboxListTile(
-                              title: Text(storeName),
-                              value: _selectedStores.contains(storeId),
-                              onChanged: (val) {
-                                setDialogState(() {
-                                  if (val == true) {
-                                    _selectedStores.add(storeId);
-                                  } else {
-                                    _selectedStores.remove(storeId);
-                                  }
-                                });
-                              },
-                            );
-                          }).toList(),
-                        );
-                      },
-                    );
-                  },
-                  loading: () =>
-                      const Center(child: CircularProgressIndicator()),
-                  error: (e, st) => Text('Error: $e'),
-                );
-              },
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Done'),
-            ),
-          ],
-        );
-      },
-    );
   }
 
   @override
@@ -720,16 +686,6 @@ class _AuthViewState extends ConsumerState<AuthView> {
                       border: OutlineInputBorder(),
                     ),
                     obscureText: true,
-                  ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton(
-                      onPressed: _showStoreSelector,
-                      child: Text(
-                        'Add user to stores (${_selectedStores.length} selected)',
-                      ),
-                    ),
                   ),
                   const SizedBox(height: 24),
                   if (_errorMessage != null) ...[

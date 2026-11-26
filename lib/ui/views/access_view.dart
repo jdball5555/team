@@ -25,6 +25,7 @@ class _AccessViewState extends ConsumerState<AccessView> {
 
   final Map<String, Map<String, bool>> _pendingChanges = {};
   final Map<String, bool> _userIsGlobal = {};
+  final Map<String, String> _userStore = {};
 
   Future<List<UserModel>> _fetchRegisteredTeamMembers() async {
     final storeId = ref.read(currentStoreIdProvider);
@@ -36,8 +37,9 @@ class _AccessViewState extends ConsumerState<AccessView> {
 
     if (storeId != null) {
       final snapshot = await FirebaseFirestore.instance
-          .collection('users')
-          .where('owned_stores', arrayContains: storeId)
+          .collection('stores')
+          .doc(storeId)
+          .collection('logins')
           .get();
       final users = snapshot.docs.map((doc) {
         final data = doc.data();
@@ -57,8 +59,9 @@ class _AccessViewState extends ConsumerState<AccessView> {
       final List<UserModel> allTeamMembers = [];
       for (final sId in ownedStores) {
         final snapshot = await FirebaseFirestore.instance
-            .collection('users')
-            .where('owned_stores', arrayContains: sId)
+            .collection('stores')
+            .doc(sId)
+            .collection('logins')
             .get();
         for (final doc in snapshot.docs) {
           final data = doc.data();
@@ -82,11 +85,13 @@ class _AccessViewState extends ConsumerState<AccessView> {
     String userId,
     String accessKey,
     bool val,
-    bool isGlobal,
-  ) {
+    bool isGlobal, {
+    String? store,
+  }) {
     setState(() {
       _pendingChanges.putIfAbsent(userId, () => {})[accessKey] = val;
       _userIsGlobal[userId] = isGlobal;
+      if (store != null && store.isNotEmpty) _userStore[userId] = store;
     });
 
     // Update global state for MainLayout sidebar protection
@@ -111,6 +116,8 @@ class _AccessViewState extends ConsumerState<AccessView> {
         final userId = entry.key;
         final changes = entry.value;
         final isGlobal = _userIsGlobal[userId] ?? false;
+        // A team member's own store (in All Stores they can be anywhere).
+        final memberStore = _userStore[userId] ?? storeId;
 
         final updateData = <String, dynamic>{};
         changes.forEach((k, v) => updateData['access_levels.$k'] = v);
@@ -123,7 +130,7 @@ class _AccessViewState extends ConsumerState<AccessView> {
         } else {
           await FirebaseFirestore.instance
               .collection('stores')
-              .doc(storeId)
+              .doc(memberStore)
               .collection('users')
               .doc(userId)
               .update(updateData);
@@ -132,6 +139,7 @@ class _AccessViewState extends ConsumerState<AccessView> {
       setState(() {
         _pendingChanges.clear();
         _userIsGlobal.clear();
+        _userStore.clear();
       });
       ref.read(unsavedChangesProvider.notifier).state = false;
       ref.read(saveChangesActionProvider.notifier).state = null;
@@ -666,6 +674,7 @@ class _AccessViewState extends ConsumerState<AccessView> {
                                         col,
                                         val,
                                         isGlobal,
+                                        store: user.store,
                                       );
                                     }
                                   },

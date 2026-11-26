@@ -13,8 +13,6 @@
 //   cancelled  the title was changed again before it went out
 //   replaced   a newer promotion took its place
 //   failed     every phone rejected it (see `error`)
-// type 'feedback' goes to the developers' phones (dev/devices.tokens, saved
-// by the Optic app).
 // type 'promotion_test' (Settings → "Test the promotion") goes straight to
 // the `tokens` on the doc, with fixed wording.
 //
@@ -40,26 +38,6 @@ const DEAD_TOKEN = new Set([
   "messaging/registration-token-not-registered",
   "messaging/invalid-registration-token",
 ]);
-
-/**
- * A push to the developers' phones (the Optic app). It's a data message so
- * Optic draws it: the Optic mark as the small icon and the icon of the app
- * it's about (`data.service`) on the right. See lib/notifications.dart.
- */
-function opticPush(tokens, { title, body, color, data }) {
-  const strData = {};
-  for (const [k, v] of Object.entries(data || {})) strData[k] = String(v == null ? "" : v);
-  return {
-    tokens,
-    data: {
-      ...strData,
-      title: String(title || "Optic").slice(0, 120),
-      body: String(body || "").slice(0, 300),
-      color: String(color || ""),
-    },
-    android: { priority: "high" },
-  };
-}
 
 exports.sendDueNotifications = onSchedule(
   { schedule: "every 1 minutes", timeoutSeconds: 120, retryCount: 0 },
@@ -89,91 +67,6 @@ exports.sendDueNotifications = onSchedule(
   },
 );
 
-// Instant push notification whenever a feedback ticket is created, replied to by a user, or reopened.
-exports.onFeedbackWritten = onDocumentWritten(
-  {
-    document: "users/{userId}/feedback/{ticketId}",
-    region: "us-central1",
-    maxInstances: 1,
-  },
-  async (event) => {
-    if (!event.data || !event.data.after.exists) return;
-
-    const before = event.data.before && event.data.before.exists ? event.data.before.data() : null;
-    const after = event.data.after.data();
-    const isNew = !before;
-    const isBug = after.type === "Bug";
-    const name = after.submitter_name || "Someone";
-    const app = after.app || after.app_name || "Axis Team";
-    const location = (after.location || after.page || "").trim();
-    const ticketPath = `users/${event.params.userId}/feedback/${event.params.ticketId}`;
-
-    let title = "";
-    let body = "";
-
-    const locPrefix = location ? `[${app} • ${location}] ` : `[${app}] `;
-
-    if (isNew) {
-      title = isBug ? `🔴 Bug from ${name}` : `🔵 Improvement from ${name}`;
-      body = (locPrefix + String(after.message || "")).slice(0, 300);
-    } else {
-      const repliesBefore = Array.isArray(before.replies) ? before.replies.length : 0;
-      const repliesAfter = Array.isArray(after.replies) ? after.replies.length : 0;
-      const reopenedBefore = Number(before.reopened_count || 0);
-      const reopenedAfter = Number(after.reopened_count || 0);
-
-      if (reopenedAfter > reopenedBefore) {
-        title = `↩️ ${name} reopened a ticket`;
-        body = (locPrefix + String(after.message || "")).slice(0, 300);
-      } else if (after.last_reply_from === "user" && repliesAfter > repliesBefore) {
-        const lastReply = after.replies[repliesAfter - 1];
-        title = `💬 ${lastReply.name || name} replied`;
-        body = String(lastReply.text || "").slice(0, 300);
-      } else {
-        return;
-      }
-    }
-
-    // Per-app switches in Optic (App → Alerts): new tickets vs. replies/reopens.
-    const serviceId = serviceIdForApp(app);
-    const alertKey = isNew ? "new_feedback" : "feedback_replies";
-    if (!(await developersWant(serviceId, alertKey))) {
-      logger.info(`Feedback push skipped: ${serviceId}.${alertKey} is off in Optic`);
-      return;
-    }
-
-    const devices = await db.collection("dev").doc("devices").get();
-    const tokens = [...new Set((devices.get("tokens") || []).filter((t) => typeof t === "string" && t))];
-    if (!tokens.length) {
-      logger.warn("No developer device tokens found in dev/devices");
-      return;
-    }
-
-    const res = await getMessaging().sendEachForMulticast(
-      opticPush(tokens, {
-        title,
-        body,
-        color: isBug ? "#FF4C52" : "#4C8DFF",
-        data: {
-          type: "feedback",
-          service: serviceId,
-          ticket_type: isBug ? "Bug" : "Improvement",
-          ticket_path: ticketPath,
-          app: app,
-          location: location,
-        },
-      }),
-    );
-
-    const dead = [];
-    res.responses.forEach((r, i) => {
-      if (!r.success && DEAD_TOKEN.has(r.error && r.error.code)) dead.push(tokens[i]);
-    });
-    if (dead.length) await devices.ref.update({ tokens: FieldValue.arrayRemove(...dead) });
-    logger.info(`Feedback push sent instantly: ${title} (${res.successCount} succeeded, ${res.failureCount} failed)`);
-  }
-);
-
 async function sendOne(ref) {
   // Claim it so it's never sent twice.
   const data = await db.runTransaction(async (tx) => {
@@ -186,45 +79,6 @@ async function sendOne(ref) {
 
   const finish = (status, extra = {}) =>
     ref.update({ status, ...extra, updated_at: FieldValue.serverTimestamp() });
-
-  // A feedback ticket (new, replied or reopened): to the developers' phones
-  // (the Optic app saves them in dev/devices.tokens). Bugs show in red.
-  if (data.type === "feedback") {
-    // If ticket_path is present on a real ticket, onFeedbackWritten handles real-time delivery
-    if (data.ticket_path && data.source !== "manual") {
-      return finish("sent", { note: "Handled in real-time by onFeedbackWritten" });
-    }
-
-    const devices = await db.collection("dev").doc("devices").get();
-    const tokens = [...new Set((devices.get("tokens") || []).filter((t) => typeof t === "string" && t))];
-    if (!tokens.length) return finish("no_device");
-    const bug = data.ticket_type === "Bug";
-    const res = await getMessaging().sendEachForMulticast(
-      opticPush(tokens, {
-        title: data.title || (bug ? "New bug" : "New improvement"),
-        body: data.body,
-        color: bug ? "#FF4C52" : "#4C8DFF",
-        data: {
-          type: "feedback",
-          service: serviceIdForApp(data.app),
-          ticket_type: bug ? "Bug" : "Improvement",
-          ticket_path: String(data.ticket_path || ""),
-          app: String(data.app || "Axis Team"),
-          location: String(data.location || ""),
-        },
-      }),
-    );
-    const dead = [];
-    res.responses.forEach((r, i) => {
-      if (!r.success && DEAD_TOKEN.has(r.error && r.error.code)) dead.push(tokens[i]);
-    });
-    if (dead.length) await devices.ref.update({ tokens: FieldValue.arrayRemove(...dead) });
-    return finish(res.successCount > 0 ? "sent" : "failed", {
-      sent_at: FieldValue.serverTimestamp(),
-      success_count: res.successCount,
-      failure_count: res.failureCount,
-    });
-  }
 
   // Settings → "Test the promotion": straight to the phone that asked.
   if (data.type === "promotion_test") {
@@ -321,6 +175,61 @@ exports.setDevStore = onCall(async (request) => {
   return { success: true, storeId, isDev: Boolean(isDev) };
 });
 
+// ---------------------------------------------------------------------------
+// Safe copies the database rules rely on (see firestore.rules):
+//   stores/{storeId}/roster/{memberId}  what every team member may see of a
+//                                       coworker (no pay, notes, permits,
+//                                       history, contact details)
+//   stores/{storeId}/logins/{uid}       the logins (owners, ops, bots) of a
+//                                       store, for that store's staff
+// tools/rebuild_projections.js fills them for data written before this.
+// ---------------------------------------------------------------------------
+const ROSTER_FIELDS = [
+  "first_name", "last_name", "preferred_name", "title", "position", "designation",
+  "additional_tags", "start_date", "end_date", "status", "store", "role", "is_ops_only",
+  "certifications", "photo_url",
+];
+const LOGIN_FIELDS = [
+  "first_name", "last_name", "email", "title", "role", "is_ops_only", "access_levels", "owned_stores",
+];
+
+function pick(data, fields) {
+  const out = {};
+  for (const f of fields) if (data[f] !== undefined) out[f] = data[f];
+  return out;
+}
+
+function rosterEntry(data) {
+  const entry = pick(data, ROSTER_FIELDS);
+  // Only whether they show on the roster, not their other access levels.
+  const levels = data.access_levels || {};
+  if (levels["Appear in Roster"] !== undefined) entry.access_levels = { "Appear in Roster": levels["Appear in Roster"] === true };
+  entry.updated_at = FieldValue.serverTimestamp();
+  return entry;
+}
+
+async function syncRoster(storeId, memberId, after) {
+  const ref = db.collection("stores").doc(storeId).collection("roster").doc(memberId);
+  if (!after) return ref.delete();
+  return ref.set(rosterEntry(after));
+}
+
+async function syncLogins(uid, before, after) {
+  const was = new Set(Array.isArray(before && before.owned_stores) ? before.owned_stores.map(String) : []);
+  const now = new Set(Array.isArray(after && after.owned_stores) ? after.owned_stores.map(String) : []);
+  const writes = [];
+  for (const storeId of was) {
+    if (!now.has(storeId)) writes.push(db.collection("stores").doc(storeId).collection("logins").doc(uid).delete());
+  }
+  for (const storeId of now) {
+    writes.push(
+      db.collection("stores").doc(storeId).collection("logins").doc(uid)
+        .set({ ...pick(after, LOGIN_FIELDS), updated_at: FieldValue.serverTimestamp() }),
+    );
+  }
+  await Promise.all(writes);
+}
+
 /**
  * Automatically synchronize user email changes from Firestore users/{userId}
  * into Firebase Authentication so that sign-in uses the updated email
@@ -333,11 +242,17 @@ exports.onUserWritten = onDocumentWritten(
     maxInstances: 10,
   },
   async (event) => {
-    if (!event.data || !event.data.after.exists) return;
-
+    if (!event.data) return;
     const before = event.data.before && event.data.before.exists ? event.data.before.data() : null;
-    const after = event.data.after.data();
+    const after = event.data.after && event.data.after.exists ? event.data.after.data() : null;
     const userId = event.params.userId;
+
+    try {
+      await syncLogins(userId, before, after);
+    } catch (e) {
+      logger.error(`Login list sync failed for ${userId}`, e);
+    }
+    if (!after) return;
 
     const newEmail = (after.email || "").trim();
     const oldEmail = (before ? before.email || "" : "").trim();
@@ -408,11 +323,17 @@ exports.onStoreUserWritten = onDocumentWritten(
     maxInstances: 10,
   },
   async (event) => {
-    if (!event.data || !event.data.after.exists) return;
-
+    if (!event.data) return;
     const before = event.data.before && event.data.before.exists ? event.data.before.data() : null;
-    const after = event.data.after.data();
+    const after = event.data.after && event.data.after.exists ? event.data.after.data() : null;
     const { storeId, memberId } = event.params;
+
+    try {
+      await syncRoster(storeId, memberId, after);
+    } catch (e) {
+      logger.error(`Roster sync failed for stores/${storeId}/users/${memberId}`, e);
+    }
+    if (!after) return;
 
     const newEmail = (after.email || "").trim();
     const oldEmail = (before ? before.email || "" : "").trim();
@@ -518,335 +439,18 @@ exports.changeUserEmail = onRequest({ cors: true, region: "us-central1" }, async
   }
 });
 
-
-
-
 // ---------------------------------------------------------------------------
-// Feedback from the other Axis apps (Scorecards, ...) into the Optic inbox.
+// Axis Optic: Axis Team's events go to Console (the developer app).
 //
-// Those apps sign people in with their *own* Firebase projects, so they can't
-// write here directly. They POST the ticket with the person's ID token from
-// their project; we verify it and store the ticket at the usual
-// users/{id}/feedback/{ticketId} path, where onFeedbackWritten pushes it to
-// the developers' phones and Optic lists it like any other ticket.
-//
-// POST https://us-central1-project-attendance-app.cloudfunctions.net/submitAppFeedback
-//   Authorization: Bearer <Firebase ID token from the app's own project>
-//   { type: "Bug" | "Improvement", message, location?, platform?, app_version? }
-// ---------------------------------------------------------------------------
-const { initializeApp: initAdminApp } = require("firebase-admin/app");
-
-// Firebase project id -> the other Axis apps Optic manages.
-//   id               Optic's id for the app (lib/services.dart in Optic)
-//   name             name shown in Optic (tickets' `app` field)
-//   prefix           prefix for the ticket owner id (users/{prefix}_{uid})
-//   adminUrl         the app's Optic admin endpoint (users list / settings);
-//                    called by opticService below
-//   serviceAccounts  that project's Cloud Functions accounts, trusted to POST
-//                    events (new user, ...) to reportAppEvent
-// Adding an app: add it here, give it an optic.js (copy Scorecards'
-// functions/optic.js), and add it to kServices in Optic.
-const EXTERNAL_APPS = {
-  "scorecards-app": {
-    id: "scorecards",
-    name: "Scorecards",
-    prefix: "scorecards",
-    adminUrl: "https://us-central1-scorecards-app.cloudfunctions.net/opticAdmin",
-    serviceAccounts: [
-      "scorecards-app@appspot.gserviceaccount.com",
-      "589112385745-compute@developer.gserviceaccount.com",
-    ],
-  },
-  // Optimizer shares project-axis-app (and its service accounts) with Asset
-  // Track and Axis Journal. Only Optimizer talks to Optic from there today; if
-  // another of them joins, this entry needs splitting by more than project
-  // and service account.
-  "project-axis-app": {
-    id: "optimizer",
-    name: "Optimizer",
-    prefix: "optimizer",
-    adminUrl: "https://us-central1-project-axis-app.cloudfunctions.net/optimizerOpticAdmin",
-    serviceAccounts: [
-      "project-axis-app@appspot.gserviceaccount.com",
-      "290026173104-compute@developer.gserviceaccount.com",
-    ],
-  },
-};
-const externalAuth = {};
-function authFor(projectId) {
-  if (!externalAuth[projectId]) {
-    // Only the project id is needed to verify that project's ID tokens.
-    externalAuth[projectId] = getAuth(initAdminApp({ projectId }, `ext-${projectId}`));
-  }
-  return externalAuth[projectId];
-}
-
-exports.submitAppFeedback = onRequest(
-  { cors: true, region: "us-central1", maxInstances: 2 },
-  async (req, res) => {
-    if (req.method !== "POST") return res.status(405).json({ error: "POST only" });
-
-    const token = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-    if (!token) return res.status(401).json({ error: "Missing sign-in token" });
-
-    // Which project issued the token? (aud = project id; verified below.)
-    let projectId = "";
-    try {
-      const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
-      projectId = String(payload.aud || "");
-    } catch (_) {
-      return res.status(401).json({ error: "Bad sign-in token" });
-    }
-    const appInfo = EXTERNAL_APPS[projectId];
-    if (!appInfo) return res.status(403).json({ error: "Unknown app" });
-
-    let user;
-    try {
-      user = await authFor(projectId).verifyIdToken(token);
-    } catch (e) {
-      logger.warn("submitAppFeedback: token rejected", e.code || e.message);
-      return res.status(401).json({ error: "Sign-in expired. Please sign in again." });
-    }
-
-    const body = req.body || {};
-    const message = String(body.message || "").trim().slice(0, 4000);
-    if (!message) return res.status(400).json({ error: "Message is required" });
-    const type = body.type === "Bug" ? "Bug" : "Improvement";
-    const location = String(body.location || "").trim().slice(0, 120);
-    const ownerId = `${appInfo.prefix}_${user.uid}`;
-    const tickets = db.collection("users").doc(ownerId).collection("feedback");
-
-    // Light flood protection: one ticket per person every 15 seconds.
-    const recent = await tickets.orderBy("timestamp", "desc").limit(1).get();
-    const last = recent.docs[0] && recent.docs[0].get("timestamp");
-    if (last && Date.now() - last.toMillis() < 15000) {
-      return res.status(429).json({ error: "Please wait a moment before sending more feedback." });
-    }
-
-    const doc = await tickets.add({
-      type,
-      app: appInfo.name,
-      location,
-      message,
-      submitted_by: ownerId,
-      submitter_name: String(body.submitter_name || user.name || "").trim().slice(0, 80) || null,
-      submitter_email: user.email || null,
-      store_id: "all",
-      status: "Open",
-      replies: [],
-      source_project: projectId,
-      source_uid: user.uid,
-      platform: String(body.platform || "").slice(0, 20),
-      app_version: String(body.app_version || "").slice(0, 20),
-      timestamp: FieldValue.serverTimestamp(),
-      updated_at: FieldValue.serverTimestamp(),
-    });
-    logger.info(`External feedback from ${appInfo.name}: ${doc.path}`);
-    return res.status(200).json({ id: doc.id });
-  },
-);
-
-
-// ---------------------------------------------------------------------------
-// Optic apps hub: per-app alerts, an activity feed, and user admin for the
-// other Axis apps.
-//
-// dev/notification_prefs  { <appId>: { <alertKey>: false } }  set in Optic
-//                         (App → Alerts). Anything missing counts as on.
-// dev/activity            { events: [ {id, service, event, title, body,
-//                         data, at} ] }, newest last, capped at 150. Optic
-//                         shows it under each app's Alerts tab.
-//
-// The other apps talk to us with Google-signed identity tokens from their
-// Cloud Functions service account (no shared secrets to set up):
-//   app  -> reportAppEvent   "a new user signed up", ...
-//   Optic -> opticService -> app's adminUrl   list users, change settings
+// Feedback isn't stored in this project: the Feedback page sends it to Axis
+// Optic's `feedback` function. New logins and stores are reported to Axis
+// Optic's reportAppEvent with a Google-signed identity token from this
+// project's Cloud Functions service account (no shared secrets), and Console
+// decides whether to push them (its Alerts settings).
 // ---------------------------------------------------------------------------
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
-const { OAuth2Client } = require("google-auth-library");
 
-const oidc = new OAuth2Client();
-const REPORT_EVENT_URL =
-  "https://us-central1-project-attendance-app.cloudfunctions.net/reportAppEvent";
-
-// Optic logins allowed to manage the other apps (matches the developer list in
-// Optic). They're read from functions/.env, which is not in the repository:
-//   DEVELOPER_EMAILS=you@example.com,other@example.com
-//   PREVERIFIED_DEVELOPERS=you@example.com
-// Addresses not in PREVERIFIED_DEVELOPERS must be verified, so nobody can
-// register one of them in this project and get in.
-const envList = (name) =>
-  String(process.env[name] || "")
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-const DEVELOPER_EMAILS = envList("DEVELOPER_EMAILS");
-const PREVERIFIED_DEVELOPERS = envList("PREVERIFIED_DEVELOPERS");
-
-function isDeveloperAuth(auth) {
-  if (!auth || !auth.token) return false;
-  const email = String(auth.token.email || "").toLowerCase();
-  if (!DEVELOPER_EMAILS.includes(email)) return false;
-  return auth.token.email_verified === true || PREVERIFIED_DEVELOPERS.includes(email);
-}
-
-/** Optic's id for an app, from the name on its tickets ("Axis Team" -> axis_team). */
-function serviceIdForApp(appName) {
-  const name = String(appName || "Axis Team").trim().toLowerCase();
-  for (const info of Object.values(EXTERNAL_APPS)) {
-    if (info.name.toLowerCase() === name) return info.id;
-  }
-  if (name === "axis team" || !name) return "axis_team";
-  return name.replace(/[^a-z0-9]+/g, "_");
-}
-
-/** Whether the developers want this alert (Optic → app → Alerts). On unless switched off. */
-async function developersWant(serviceId, alertKey) {
-  try {
-    const prefs = await db.collection("dev").doc("notification_prefs").get();
-    const forApp = (prefs.exists && prefs.get(serviceId)) || {};
-    return forApp[alertKey] !== false;
-  } catch (e) {
-    logger.warn("Could not read dev/notification_prefs; sending anyway", e);
-    return true;
-  }
-}
-
-/** Adds an entry to the activity feed Optic shows for each app. */
-async function logActivity(serviceId, alertKey, title, body, data) {
-  const ref = db.collection("dev").doc("activity");
-  const entry = {
-    id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    service: serviceId,
-    event: alertKey,
-    title: String(title || "").slice(0, 120),
-    body: String(body || "").slice(0, 300),
-    data: data || {},
-    at: Timestamp.now(),
-  };
-  await db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    const events = (snap.exists && Array.isArray(snap.get("events")) ? snap.get("events") : []).concat(entry);
-    tx.set(ref, { events: events.slice(-150), updated_at: FieldValue.serverTimestamp() }, { merge: true });
-  });
-}
-
-/**
- * Logs an app event and, if that alert is on in Optic, pushes it to every
- * developer phone (dev/devices.tokens). Tapping it opens that app in Optic.
- */
-async function notifyDevelopers(serviceId, alertKey, { title, body, data = {}, color = "#FF4C52" }) {
-  try {
-    await logActivity(serviceId, alertKey, title, body, data);
-  } catch (e) {
-    logger.warn("Could not log activity", e);
-  }
-  if (!(await developersWant(serviceId, alertKey))) {
-    logger.info(`Alert skipped: ${serviceId}.${alertKey} is off in Optic`);
-    return "muted";
-  }
-  const devices = await db.collection("dev").doc("devices").get();
-  const tokens = [...new Set((devices.get("tokens") || []).filter((t) => typeof t === "string" && t))];
-  if (!tokens.length) return "no_device";
-
-  const res = await getMessaging().sendEachForMulticast(
-    opticPush(tokens, {
-      title,
-      body,
-      color,
-      data: { ...data, type: "app_event", service: serviceId, event: alertKey },
-    }),
-  );
-  const dead = [];
-  res.responses.forEach((r, i) => {
-    if (!r.success && DEAD_TOKEN.has(r.error && r.error.code)) dead.push(tokens[i]);
-  });
-  if (dead.length) await devices.ref.update({ tokens: FieldValue.arrayRemove(...dead) });
-  logger.info(`Alert ${serviceId}.${alertKey}: ${res.successCount} sent, ${res.failureCount} failed`);
-  return "sent";
-}
-
-// Axis Team: a new login (/users/{uid}) was created.
-exports.onAxisUserCreated = onDocumentCreated(
-  { document: "users/{userId}", region: "us-central1", maxInstances: 2 },
-  async (event) => {
-    const userId = event.params.userId;
-    // Ticket owners for the other apps (users/scorecards_x/...) aren't logins.
-    if (Object.values(EXTERNAL_APPS).some((a) => userId.startsWith(`${a.prefix}_`))) return;
-    const d = (event.data && event.data.data()) || {};
-    const name = [d.first_name, d.last_name].filter((s) => s && String(s).trim()).join(" ");
-    const who = name || d.email || "Someone";
-    const role = d.role ? ` · ${d.role}` : "";
-    await notifyDevelopers("axis_team", "new_user", {
-      title: "🆕 New Axis Team login",
-      body: `${who}${d.email && name ? ` (${d.email})` : ""}${role}`,
-      data: { uid: userId },
-      color: "#FF4C52",
-    });
-  },
-);
-
-// Axis Team: a new store was created.
-exports.onAxisStoreCreated = onDocumentCreated(
-  { document: "stores/{storeId}", region: "us-central1", maxInstances: 2 },
-  async (event) => {
-    const d = (event.data && event.data.data()) || {};
-    await notifyDevelopers("axis_team", "new_store", {
-      title: "🏪 New Axis Team store",
-      body: `${d.name || event.params.storeId}${d.is_dev ? " (dev store)" : ""}`,
-      data: { store_id: event.params.storeId },
-      color: "#FF4C52",
-    });
-  },
-);
-
-/** Which external app a Google identity token belongs to (by service account). */
-async function externalAppForServiceToken(token, audience) {
-  const ticket = await oidc.verifyIdToken({ idToken: token, audience });
-  const p = ticket.getPayload() || {};
-  const email = String(p.email || "").toLowerCase();
-  if (!p.email_verified) throw new Error(`unverified service account ${email}`);
-  const app = Object.values(EXTERNAL_APPS).find((a) => (a.serviceAccounts || []).includes(email));
-  if (!app) throw new Error(`untrusted service account ${email || p.sub}`);
-  return app;
-}
-
-// POST https://us-central1-project-attendance-app.cloudfunctions.net/reportAppEvent
-//   Authorization: Bearer <Google identity token for this URL, from the app's
-//                  Cloud Functions service account>
-//   { event: "new_user", title, body, data?: { uid, ... }, color? }
-exports.reportAppEvent = onRequest(
-  { region: "us-central1", maxInstances: 2 },
-  async (req, res) => {
-    if (req.method !== "POST") return res.status(405).json({ error: "POST only" });
-    const token = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-    if (!token) return res.status(401).json({ error: "Missing token" });
-
-    let app;
-    try {
-      app = await externalAppForServiceToken(token, REPORT_EVENT_URL);
-    } catch (e) {
-      logger.warn("reportAppEvent: rejected", e.message);
-      return res.status(403).json({ error: "Not allowed" });
-    }
-
-    const b = req.body || {};
-    const alertKey = String(b.event || "").replace(/[^a-z0-9_]/gi, "").slice(0, 40);
-    if (!alertKey) return res.status(400).json({ error: "event is required" });
-    const data = {};
-    if (b.data && typeof b.data === "object") {
-      for (const [k, v] of Object.entries(b.data).slice(0, 20)) data[String(k).slice(0, 40)] = String(v).slice(0, 200);
-    }
-    const color = /^#[0-9a-f]{6}$/i.test(String(b.color || "")) ? b.color : "#7855C1";
-    const result = await notifyDevelopers(app.id, alertKey, {
-      title: String(b.title || `${app.name}: ${alertKey}`),
-      body: String(b.body || ""),
-      data,
-      color,
-    });
-    return res.status(200).json({ ok: true, result });
-  },
-);
+const REPORT_EVENT_URL = "https://us-central1-axis-optic-ce4f2.cloudfunctions.net/reportAppEvent";
 
 /** A Google identity token from this function's service account, for `audience`. */
 async function googleIdentityToken(audience) {
@@ -858,38 +462,51 @@ async function googleIdentityToken(audience) {
   return r.text();
 }
 
-// Optic → another app's admin endpoint (list users, change a user's settings).
-// Callable: { service: "scorecards", action: "listUsers" | "getUser" |
-//             "updateUser" | "userAction" | "summary", ... }
-exports.opticService = onCall({ region: "us-central1", maxInstances: 2, timeoutSeconds: 60 }, async (request) => {
-  if (!isDeveloperAuth(request.auth)) {
-    throw new HttpsError("permission-denied", "Only Optic developer logins can manage apps.");
-  }
-  const data = request.data || {};
-  const app = Object.values(EXTERNAL_APPS).find((a) => a.id === data.service);
-  if (!app || !app.adminUrl) throw new HttpsError("not-found", `No admin endpoint for "${data.service}".`);
-
-  let res;
+/** Sends an alert to Console. Never throws: a missed alert isn't worth failing over. */
+async function reportToConsole(event, { title, body, data = {}, color = "#FF4C52" }) {
   try {
-    const token = await googleIdentityToken(app.adminUrl);
-    res = await fetch(app.adminUrl, {
+    const token = await googleIdentityToken(REPORT_EVENT_URL);
+    const res = await fetch(REPORT_EVENT_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ ...data, by: request.auth.token.email || request.auth.uid }),
-      signal: AbortSignal.timeout(45000),
+      body: JSON.stringify({ event, title, body, data, color }),
+      signal: AbortSignal.timeout(20000),
     });
+    if (!res.ok) logger.warn(`Console event ${event}: HTTP ${res.status}`, await res.text());
   } catch (e) {
-    logger.error(`opticService: ${app.name} unreachable`, e);
-    throw new HttpsError("unavailable", `${app.name} couldn't be reached.`);
+    logger.warn(`Console event ${event} not sent`, e);
   }
-  let json = {};
-  try {
-    json = await res.json();
-  } catch (_) {}
-  if (!res.ok) {
-    logger.warn(`opticService: ${app.name} said ${res.status}`, json);
-    const code = res.status === 404 ? "not-found" : res.status === 400 ? "invalid-argument" : res.status === 403 ? "permission-denied" : "internal";
-    throw new HttpsError(code, json.error || `${app.name} returned HTTP ${res.status}`);
-  }
-  return json;
-});
+}
+
+// Axis Team: a new login (/users/{uid}) was created.
+exports.onAxisUserCreated = onDocumentCreated(
+  { document: "users/{userId}", region: "us-central1", maxInstances: 2 },
+  async (event) => {
+    const userId = event.params.userId;
+    const d = (event.data && event.data.data()) || {};
+    const name = [d.first_name, d.last_name].filter((s) => s && String(s).trim()).join(" ");
+    const who = name || d.email || "Someone";
+    const role = d.role ? ` · ${d.role}` : "";
+    await reportToConsole("new_user", {
+      title: "🆕 New Axis Team login",
+      body: `${who}${d.email && name ? ` (${d.email})` : ""}${role}`,
+      data: { uid: userId },
+    });
+  },
+);
+
+// Axis Team: a new store was created.
+exports.onAxisStoreCreated = onDocumentCreated(
+  { document: "stores/{storeId}", region: "us-central1", maxInstances: 2 },
+  async (event) => {
+    const d = (event.data && event.data.data()) || {};
+    await reportToConsole("new_store", {
+      title: "🏪 New Axis Team store",
+      body: `${d.name || event.params.storeId}${d.is_dev ? " (dev store)" : ""}`,
+      data: { store_id: event.params.storeId },
+    });
+  },
+);
+
+// Console (Axis Optic's developer app): user admin and its sign-in (console.js).
+Object.assign(exports, require("./console"));

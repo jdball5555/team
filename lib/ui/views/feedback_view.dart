@@ -1,24 +1,16 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../providers/app_providers.dart';
+import '../../services/feedback_service.dart';
 
-/// Feedback tickets live under the person who sent them:
-/// /users/{userId}/feedback/{ticketId}
-///   type: "Bug" | "Improvement", message, submitted_by, store_id, timestamp
-///   submitter_name, submitter_email, store_name
-///   status: "Open" | "Closed" (a developer closed it) | "Resolved" (you agreed)
-///   replies: [ { from: "developer" | "user", name, text, at } ]
-/// Developers answer them in the Optic app. New tickets, replies and reopens
-/// also queue a push to the developers in /notifications.
-CollectionReference<Map<String, dynamic>> _ticketsFor(String userId) =>
-    FirebaseFirestore.instance
-        .collection('users')
-        .doc(userId)
-        .collection('feedback');
+/// Feedback tickets live in Axis Optic, not in Axis Team's database
+/// (services/feedback_service.dart). Developers answer them in Console, which
+/// also gets a push for new tickets, replies and reopens.
 
 // The app's own red and teal (they follow the Bright colors setting).
 Color get _bugColor => AppTheme.red;
@@ -31,33 +23,6 @@ Color _onSolid(Color c) =>
     : Colors.black87;
 
 const _feedbackEmail = 'contact@axisoptic.com';
-
-/// Lets the developers' phones know (sent by the Cloud Function).
-Future<void> _notifyDevelopers({
-  required String ticketPath,
-  required bool bug,
-  required String title,
-  required String body,
-  String app = 'Axis Team',
-  String location = '',
-}) async {
-  try {
-    await FirebaseFirestore.instance.collection('notifications').add({
-      'type': 'feedback',
-      'ticket_type': bug ? 'Bug' : 'Improvement',
-      'ticket_path': ticketPath,
-      'app': app,
-      'location': location,
-      'title': title,
-      'body': body.length > 140 ? '${body.substring(0, 140)}…' : body,
-      'send_at': Timestamp.now(),
-      'status': 'scheduled',
-      'created_at': FieldValue.serverTimestamp(),
-    });
-  } catch (e) {
-    debugPrint('Developer notification not queued: $e');
-  }
-}
 
 class FeedbackView extends ConsumerStatefulWidget {
   const FeedbackView({super.key});
@@ -72,11 +37,29 @@ class _FeedbackViewState extends ConsumerState<FeedbackView> {
   String _type = 'Improvement';
   bool _isSubmitting = false;
 
+  /// This person's tickets, reloaded after every change and once a minute
+  /// (so developer replies show up while the page is open).
+  Future<List<FeedbackTicket>>? _tickets;
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+    _poll = Timer.periodic(const Duration(minutes: 1), (_) => _reload());
+  }
+
   @override
   void dispose() {
+    _poll?.cancel();
     _messageController.dispose();
     _locationController.dispose();
     super.dispose();
+  }
+
+  void _reload() {
+    if (!mounted) return;
+    setState(() => _tickets = FeedbackApi.list());
   }
 
   String _myName() {
@@ -91,54 +74,40 @@ class _FeedbackViewState extends ConsumerState<FeedbackView> {
   Future<void> _submitFeedback() async {
     final message = _messageController.text.trim();
     final location = _locationController.text.trim();
-    final user = ref.read(currentUserProvider);
-    final userId = user?['id'] as String?;
+    final userId = ref.read(currentUserProvider)?['id'] as String?;
     if (message.isEmpty || userId == null) return;
     final storeId = ref.read(currentStoreIdProvider);
     final stores = ref.read(allStoresStreamProvider).valueOrNull ?? const [];
     final storeName =
         stores.where((s) => s['id'] == storeId).firstOrNull?['name'] as String?;
-    final bug = _type == 'Bug';
 
     setState(() => _isSubmitting = true);
     try {
-      final doc = await _ticketsFor(userId).add({
-        'type': _type,
-        'app': 'Axis Team',
-        'location': location,
-        'message': message,
-        'submitted_by': userId,
-        'submitter_name': _myName(),
-        'submitter_email': user?['email'],
-        'store_id': storeId ?? 'all',
-        'store_name': ?storeName,
-        'status': 'Open',
-        'replies': [],
-        'timestamp': FieldValue.serverTimestamp(),
-        'updated_at': FieldValue.serverTimestamp(),
-      });
-      await _notifyDevelopers(
-        ticketPath: doc.path,
-        bug: bug,
-        app: 'Axis Team',
+      await FeedbackApi.submit(
+        bug: _type == 'Bug',
         location: location,
-        title: bug
-            ? '🔴 Bug from ${_myName()}'
-            : '🔵 Improvement from ${_myName()}',
-        body: location.isNotEmpty ? '[$location] $message' : message,
+        message: message,
+        name: _myName(),
+        storeId: storeId,
+        storeName: storeName,
       );
       _messageController.clear();
       _locationController.clear();
+      _reload();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Feedback sent. Thank you!')),
         );
       }
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Couldn\'t send your feedback. Please try again.'),
+          SnackBar(
+            content: Text(
+              e is FeedbackException
+                  ? e.message
+                  : 'Couldn\'t send your feedback. Please try again.',
+            ),
           ),
         );
       }
@@ -214,13 +183,15 @@ class _FeedbackViewState extends ConsumerState<FeedbackView> {
                   if (userId == null)
                     const _NoTickets()
                   else
-                    StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                      stream: _ticketsFor(userId).snapshots(),
+                    FutureBuilder<List<FeedbackTicket>>(
+                      future: _tickets,
                       builder: (context, snapshot) {
-                        if (snapshot.hasError) {
-                          return const _NoTickets(
-                            message:
-                                'Your tickets couldn\'t be loaded right now.',
+                        if (snapshot.hasError && !snapshot.hasData) {
+                          final e = snapshot.error;
+                          return _NoTickets(
+                            message: e is FeedbackException
+                                ? e.message
+                                : 'Your tickets couldn\'t be loaded right now.',
                           );
                         }
                         if (!snapshot.hasData) {
@@ -229,48 +200,37 @@ class _FeedbackViewState extends ConsumerState<FeedbackView> {
                             child: Center(child: CircularProgressIndicator()),
                           );
                         }
-                        DateTime when(
-                          QueryDocumentSnapshot<Map<String, dynamic>> d,
-                        ) =>
-                            ((d.data()['updated_at'] ?? d.data()['timestamp'])
-                                    as Timestamp?)
-                                ?.toDate() ??
-                            DateTime(2100);
-                        final all = snapshot.data!.docs.toList()
+                        DateTime when(FeedbackTicket t) =>
+                            t.updated ?? t.created ?? DateTime(2100);
+                        final all = snapshot.data!.toList()
                           ..sort((a, b) => when(b).compareTo(when(a)));
-                        String status(
-                          QueryDocumentSnapshot<Map<String, dynamic>> d,
-                        ) => d.data()['status'] as String? ?? 'Open';
-                        DateTime whenCreated(
-                          QueryDocumentSnapshot<Map<String, dynamic>> d,
-                        ) =>
-                            ((d.data()['timestamp'] ?? d.data()['updated_at'])
-                                    as Timestamp?)
-                                ?.toDate() ??
+                        DateTime whenCreated(FeedbackTicket t) =>
+                            t.created ??
+                            t.updated ??
                             DateTime.fromMillisecondsSinceEpoch(0);
-                        int compareOpen(
-                          QueryDocumentSnapshot<Map<String, dynamic>> a,
-                          QueryDocumentSnapshot<Map<String, dynamic>> b,
-                        ) {
-                          final aBug =
-                              (a.data()['type'] as String? ?? '') == 'Bug';
-                          final bBug =
-                              (b.data()['type'] as String? ?? '') == 'Bug';
-                          if (aBug != bBug) return aBug ? -1 : 1;
+                        int compareOpen(FeedbackTicket a, FeedbackTicket b) {
+                          if (a.isBug != b.isBug) return a.isBug ? -1 : 1;
                           final cmp = whenCreated(a).compareTo(whenCreated(b));
                           if (cmp != 0) return cmp;
                           return a.id.compareTo(b.id);
                         }
 
                         final closed = all
-                            .where((d) => status(d) == 'Closed')
+                            .where((t) => t.status == 'Closed')
                             .toList();
                         final open =
-                            all.where((d) => status(d) == 'Open').toList()
+                            all.where((t) => t.status == 'Open').toList()
                               ..sort(compareOpen);
                         final done = all
-                            .where((d) => status(d) == 'Resolved')
+                            .where((t) => t.status == 'Resolved')
                             .toList();
+
+                        Widget ticket(FeedbackTicket t) => _FeedbackTicket(
+                          key: ValueKey(t.id),
+                          ticket: t,
+                          myName: _myName(),
+                          onChanged: _reload,
+                        );
 
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -280,19 +240,16 @@ class _FeedbackViewState extends ConsumerState<FeedbackView> {
                                 'Closed by a developer · please check',
                                 theme,
                               ),
-                              for (final t in closed)
-                                _FeedbackTicket(ticket: t, myName: _myName()),
+                              for (final t in closed) ticket(t),
                               const SizedBox(height: 20),
                             ],
                             _SectionTitle('My open tickets', theme),
                             if (open.isEmpty) const _NoTickets(),
-                            for (final t in open)
-                              _FeedbackTicket(ticket: t, myName: _myName()),
+                            for (final t in open) ticket(t),
                             if (done.isNotEmpty) ...[
                               const SizedBox(height: 20),
                               _SectionTitle('Done', theme),
-                              for (final t in done.take(10))
-                                _FeedbackTicket(ticket: t, myName: _myName()),
+                              for (final t in done.take(10)) ticket(t),
                             ],
                           ],
                         );
@@ -607,9 +564,17 @@ class _NoTickets extends StatelessWidget {
 /// A ticket with the conversation, and (once a developer closes it) the
 /// choice to agree or reopen.
 class _FeedbackTicket extends StatefulWidget {
-  final QueryDocumentSnapshot<Map<String, dynamic>> ticket;
+  final FeedbackTicket ticket;
   final String myName;
-  const _FeedbackTicket({required this.ticket, required this.myName});
+
+  /// Reloads the list after a change.
+  final VoidCallback onChanged;
+  const _FeedbackTicket({
+    super.key,
+    required this.ticket,
+    required this.myName,
+    required this.onChanged,
+  });
 
   @override
   State<_FeedbackTicket> createState() => _FeedbackTicketState();
@@ -625,46 +590,25 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
     super.dispose();
   }
 
-  Map<String, dynamic> _userReply(String text) => {
-    'from': 'user',
-    'name': widget.myName,
-    'text': text,
-    'at': Timestamp.now(),
-  };
-
-  Future<void> _save(
-    Map<String, dynamic> changes,
-    String done, {
-    String? notifyTitle,
-    String? notifyBody,
-  }) async {
+  Future<void> _save(Future<void> Function() change, String done) async {
     setState(() => _busy = true);
     try {
-      await widget.ticket.reference.update({
-        ...changes,
-        'updated_at': FieldValue.serverTimestamp(),
-      });
-      if (notifyTitle != null) {
-        final d = widget.ticket.data();
-        await _notifyDevelopers(
-          ticketPath: widget.ticket.reference.path,
-          bug: d['type'] == 'Bug',
-          app: d['app'] as String? ?? 'Axis Team',
-          location: (d['location'] as String? ?? '').trim(),
-          title: notifyTitle,
-          body: notifyBody ?? '',
-        );
-      }
+      await change();
+      widget.onChanged();
       if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(done)));
       }
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Couldn\'t save that. Please try again.'),
+          SnackBar(
+            content: Text(
+              e is FeedbackException
+                  ? e.message
+                  : 'Couldn\'t save that. Please try again.',
+            ),
           ),
         );
       }
@@ -678,13 +622,8 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
     if (text.isEmpty) return;
     _reply.clear();
     _save(
-      {
-        'replies': FieldValue.arrayUnion([_userReply(text)]),
-        'last_reply_from': 'user',
-      },
+      () => FeedbackApi.reply(widget.ticket.id, text, widget.myName),
       'Reply sent.',
-      notifyTitle: '💬 ${widget.myName} replied',
-      notifyBody: text,
     );
   }
 
@@ -722,18 +661,8 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
     if (ok != true) return;
     final text = note.text.trim();
     await _save(
-      {
-        'status': 'Open',
-        'reopened_count': FieldValue.increment(1),
-        'last_reply_from': 'user',
-        if (text.isNotEmpty)
-          'replies': FieldValue.arrayUnion([_userReply(text)]),
-      },
+      () => FeedbackApi.reopen(widget.ticket.id, text, widget.myName),
       'Ticket reopened. The developer will take another look.',
-      notifyTitle: '↩️ ${widget.myName} reopened a ticket',
-      notifyBody: text.isEmpty
-          ? (widget.ticket.data()['message'] as String? ?? '')
-          : text,
     );
   }
 
@@ -741,19 +670,15 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final muted = theme.textTheme.bodySmall?.color;
-    final data = widget.ticket.data();
-    final isBug = data['type'] == 'Bug';
-    final color = isBug ? _bugColor : _ideaColor;
-    final status = data['status'] as String? ?? 'Open';
-    final time = (data['timestamp'] as Timestamp?)?.toDate();
+    final t = widget.ticket;
+    final color = t.isBug ? _bugColor : _ideaColor;
+    final status = t.status;
+    final time = t.created;
     final submittedOn = time == null
         ? 'Sending…'
         : '${time.month}/${time.day}/${time.year}';
-    final replies = [
-      for (final r in (data['replies'] as List? ?? const []))
-        if (r is Map) r,
-    ];
-    final reopened = ((data['reopened_count'] as num?) ?? 0) > 0;
+    final replies = t.replies;
+    final reopened = t.reopenedCount > 0;
     final (statusLabel, statusColor) = switch (status) {
       'Closed' => ('Closed by developer', AppTheme.green),
       'Resolved' => ('Done', AppTheme.green),
@@ -785,7 +710,7 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
                     Row(
                       children: [
                         Icon(
-                          isBug
+                          t.isBug
                               ? Icons.bug_report_outlined
                               : Icons.lightbulb_outline,
                           size: 18,
@@ -793,7 +718,7 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
                         ),
                         const SizedBox(width: 6),
                         Text(
-                          data['type'] as String? ?? 'Feedback',
+                          t.type,
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
                             color: color,
@@ -801,12 +726,10 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
                         ),
                         const SizedBox(width: 8),
                         _StatusPill(label: statusLabel, color: statusColor),
-                        if (((data['location'] as String?) ?? '')
-                            .trim()
-                            .isNotEmpty) ...[
+                        if (t.location.isNotEmpty) ...[
                           const SizedBox(width: 8),
                           _StatusPill(
-                            label: (data['location'] as String).trim(),
+                            label: t.location,
                             color:
                                 theme.textTheme.bodyMedium?.color?.withValues(
                                   alpha: 0.7,
@@ -823,7 +746,7 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
                     ),
                     const SizedBox(height: 10),
                     Text(
-                      data['message'] as String? ?? '',
+                      t.message,
                       style: TextStyle(
                         color: theme.textTheme.bodyLarge?.color,
                         height: 1.4,
@@ -870,10 +793,10 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
                           FilledButton.icon(
                             onPressed: _busy
                                 ? null
-                                : () => _save({
-                                    'status': 'Resolved',
-                                    'resolved_at': FieldValue.serverTimestamp(),
-                                  }, 'Thanks! Marked as done.'),
+                                : () => _save(
+                                    () => FeedbackApi.resolve(t.id),
+                                    'Thanks! Marked as done.',
+                                  ),
                             style: FilledButton.styleFrom(
                               backgroundColor: AppTheme.green,
                               foregroundColor: Colors.white,
@@ -930,13 +853,13 @@ class _FeedbackTicketState extends State<_FeedbackTicket> {
 
 class _ReplyLine extends StatelessWidget {
   const _ReplyLine({required this.reply});
-  final Map reply;
+  final FeedbackReply reply;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final dev = reply['from'] == 'developer';
-    final at = (reply['at'] as Timestamp?)?.toDate();
+    final dev = reply.fromDeveloper;
+    final at = reply.at;
     final when = at == null ? '' : ' · ${at.month}/${at.day}';
     return Container(
       width: double.infinity,
@@ -980,7 +903,7 @@ class _ReplyLine extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            reply['text'] as String? ?? '',
+            reply.text,
             style: TextStyle(
               color: theme.textTheme.bodyLarge?.color,
               height: 1.35,

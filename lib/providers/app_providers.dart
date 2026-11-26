@@ -10,16 +10,65 @@ import '../core/staffing_calculator.dart';
 /// null represents 'Both Stores'
 final currentStoreIdProvider = StateProvider<String?>((ref) => null);
 
+/// The stores [user] can use: null for every store (developer), otherwise
+/// owned_stores (owners, leaders) or their own store (team members). The
+/// database rules (firestore.rules) allow exactly these.
+List<String>? accessibleStoreIds(Map<String, dynamic>? user) {
+  if (user == null) return const [];
+  if (user['role'] == 'developer') return null;
+  final owned = (user['owned_stores'] as List?)?.map((e) => e.toString()).toList();
+  if (owned != null && owned.isNotEmpty) return owned;
+  final store = user['storeId'] as String?;
+  if (store != null && store.isNotEmpty) return [store];
+  return const [];
+}
+
+/// A team member's own full record (stores/{storeId}/users/{userId}); null
+/// for owners, ops and bots.
+final ownMemberDocProvider = StreamProvider<Map<String, dynamic>?>((ref) {
+  final user = ref.watch(currentUserProvider);
+  final storeId = user?['storeId'] as String?;
+  final memberId = user?['userId'] as String?;
+  if (storeId == null || storeId.isEmpty || memberId == null || memberId.isEmpty) {
+    return Stream.value(null);
+  }
+  return FirebaseFirestore.instance
+      .collection('stores')
+      .doc(storeId)
+      .collection('users')
+      .doc(memberId)
+      .snapshots()
+      .map((d) => d.data());
+});
+
+/// Owners, ops, bots and the developer: they see the store's logins.
+bool isStaffLogin(Map<String, dynamic>? user) {
+  if (user == null) return false;
+  if (user['role'] == 'developer') return true;
+  final owned = user['owned_stores'];
+  return owned is List && owned.isNotEmpty;
+}
+
+/// Whether this login sees full team records (pay, notes, permits,
+/// history): staff, and team members whose record has Access Team Members
+/// or Access Schedule. Everyone else sees the roster. Matches the rules
+/// (seesTeamRecords in firestore.rules).
+final canSeeTeamRecordsProvider = Provider<bool>((ref) {
+  final user = ref.watch(currentUserProvider);
+  if (user == null) return false;
+  if (isStaffLogin(user)) return true;
+  final levels = ref.watch(ownMemberDocProvider).valueOrNull?['access_levels'];
+  return levels is Map &&
+      (levels['Access Team Members'] == true || levels['Access Schedule'] == true);
+});
+
 /// Base FirestoreService for global queries (does not depend on currentStoreId)
 final baseFirestoreServiceProvider = Provider<FirestoreService>((ref) {
   final currentUser = ref.watch(currentUserProvider);
-  final ownedStores = (currentUser?['owned_stores'] as List?)
-      ?.map((e) => e.toString())
-      .toList();
   return FirestoreService(
-    allowedStoreIds: (ownedStores != null && ownedStores.isNotEmpty)
-        ? ownedStores
-        : null,
+    allowedStoreIds: accessibleStoreIds(currentUser),
+    rosterOnly: !ref.watch(canSeeTeamRecordsProvider),
+    showLogins: isStaffLogin(currentUser),
   );
 });
 
@@ -28,14 +77,11 @@ final baseFirestoreServiceProvider = Provider<FirestoreService>((ref) {
 final firestoreServiceProvider = Provider<FirestoreService>((ref) {
   final storeId = ref.watch(currentStoreIdProvider);
   final currentUser = ref.watch(currentUserProvider);
-  final ownedStores = (currentUser?['owned_stores'] as List?)
-      ?.map((e) => e.toString())
-      .toList();
   return FirestoreService(
     storeId: storeId,
-    allowedStoreIds: (ownedStores != null && ownedStores.isNotEmpty)
-        ? ownedStores
-        : null,
+    allowedStoreIds: accessibleStoreIds(currentUser),
+    rosterOnly: !ref.watch(canSeeTeamRecordsProvider),
+    showLogins: isStaffLogin(currentUser),
   );
 });
 
@@ -69,14 +115,12 @@ final storeMembersProvider = StreamProvider.family<List<UserModel>, String>((
   ref,
   storeId,
 ) {
-  final ownedStores = (ref.watch(currentUserProvider)?['owned_stores'] as List?)
-      ?.map((e) => e.toString())
-      .toList();
+  final currentUser = ref.watch(currentUserProvider);
   return FirestoreService(
     storeId: storeId,
-    allowedStoreIds: (ownedStores != null && ownedStores.isNotEmpty)
-        ? ownedStores
-        : null,
+    allowedStoreIds: accessibleStoreIds(currentUser),
+    rosterOnly: !ref.watch(canSeeTeamRecordsProvider),
+    showLogins: isStaffLogin(currentUser),
   ).streamUsers().map(
     (users) =>
         users.where((u) => appearsOnTeam(u) && isCurrentMember(u)).toList(),
