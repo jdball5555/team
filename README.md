@@ -8,18 +8,22 @@ A scheduling and shift-operations platform for quick-service restaurants, built 
 
 Axis Team handles a restaurant's people operations in one place. The web app is for owners and leaders: building schedules from templates, managing the roster, running shift boards and following each person's training and promotions. The same codebase runs as a phone app for team members, showing their schedule, the shift board and their progress. Several stores can be run from one login.
 
-| Team members | Rosters and staffing |
+| Dashboard | Team members |
 | --- | --- |
-| ![Team members](docs/screenshots/team-members.png) | ![Rosters and staffing](docs/screenshots/rosters.png) |
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Team members](docs/screenshots/team-members.png) |
+| **Rosters and staffing** | **Schedule builder** |
+| ![Rosters and staffing](docs/screenshots/rosters.png) | ![Schedule builder](docs/screenshots/schedule.png) |
 
-Screenshots show a test store filled with made-up sample data.
+Screenshots show test stores filled with made-up sample data.
 
 ## Features
 
-- **Schedule builder.** Weekly schedules built from per-day templates of positions and time slots, with a coverage strip showing where the day is short or overstaffed.
+- **Dashboard.** Average tenure, how many hires the rosters are short, and the team broken down by working time, position, designation, permits and years at the store, for one store or all of them.
+- **Schedule builder.** Weekly schedules built from per-day templates of positions and time slots, on an hour-by-hour timeline with a coverage strip showing where the day is short or overstaffed, and labor, needed and open hours for the day and week.
 - **Automatic scheduling.** A local algorithm fills the week from availability, time off, labor rules (rest gaps, curfews for minors, days in a row) and each person's habits. An optional CP-SAT solver (Google OR-Tools) finds an optimal schedule, and the app keeps whichever covers more.
 - **AI instructions.** Managers can type requests like "Jordan needs 1 hour of admin after his truck shift" and the schedule is reworked around them, using the Gemini API.
-- **Roster and team.** Titles, tags, areas, availability, time off requests and member details, with access levels for each leader.
+- **Roster and team.** A searchable team list with titles, training checklists, positions, tags, designations, working times, average shifts and pay, plus availability, time off requests and member details, with access levels for each leader.
+- **Rosters and staffing.** Each part of the day (daytime and night, by position) shows its staff, their shifts per week and whether the shifts it needs are covered.
 - **Shift boards.** A live board of who is on which position, with a customizable layout.
 - **Training and title journeys.** Training reviews and checklists for new hires, and a path of titles each person works through. Promotions send the team member a push notification and a congratulations screen.
 - **Team member app.** My schedule, the shift board, the roster and the person's own journey, on Android and iOS.
@@ -100,7 +104,7 @@ All names, stores and schedules in the sample data and tests are made up.
 
 ## Status
 
-**Current version: 0.9.6.** In active development. See the [changelog](CHANGELOG.md) for version history.
+**Current version: 0.9.7.** In active development. See the [changelog](CHANGELOG.md) for version history.
 
 ## License
 

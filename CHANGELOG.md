@@ -5,6 +5,15 @@ Versions follow [Semantic Versioning](https://semver.org): **major** for redesig
 
 Only versions with a saved snapshot are in the repository's history.
 
+## [0.9.7] — 2026-11-26
+
+### Added
+- README screenshots of the dashboard and the schedule builder, and new team members and rosters screenshots
+- Dashboard and rosters and staffing in the README's feature list
+
+### Fixed
+- The website sidebar showing v0.9.5 after the 0.9.6 release
+
 ## [0.9.6] — 2026-11-25
 
 ### Security
